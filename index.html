@@ -1,0 +1,499 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>ASCII Pool</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #0a0a0a;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    font-family: 'Courier New', Courier, monospace;
+    user-select: none;
+  }
+  #title {
+    color: #2db82d;
+    font-size: 18px;
+    letter-spacing: 8px;
+    margin-bottom: 12px;
+    text-shadow: 0 0 10px #2db82d66;
+  }
+  canvas { display: block; cursor: crosshair; }
+  #msg {
+    margin-top: 10px;
+    color: #555;
+    font-size: 11px;
+    letter-spacing: 2px;
+    min-height: 16px;
+  }
+</style>
+</head>
+<body>
+
+<div id="title">[ A S C I I &nbsp; P O O L ]</div>
+<canvas id="c"></canvas>
+<div id="msg">DRAG FROM [O] TO AIM &bull; RELEASE TO SHOOT &bull; R = RESTART</div>
+
+<script src="vendor/victor.js"></script>
+<script>
+// ---------------------------------------------------------------------------
+// Setup
+// ---------------------------------------------------------------------------
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+const msgEl  = document.getElementById('msg');
+
+const W = 820, H = 420;
+canvas.width  = W;
+canvas.height = H;
+
+const RAIL     = 42;
+const LEFT     = RAIL,     TOP    = RAIL;
+const RIGHT    = W - RAIL, BOTTOM = H - RAIL;
+const PW       = RIGHT - LEFT;
+const PH       = BOTTOM - TOP;
+
+const BALL_R     = 14;
+const FRICTION   = 0.9855;
+const MIN_SPEED  = 0.07;
+const MAX_POWER  = 15;   // px / frame at full drag
+const DRAG_SCALE = 110;  // px of drag = full power
+const POCKET_R   = 21;
+
+// ---------------------------------------------------------------------------
+// Pockets
+// ---------------------------------------------------------------------------
+const POCKETS = [
+  new Victor(LEFT,          TOP),
+  new Victor(LEFT + PW / 2, TOP    - 6),
+  new Victor(RIGHT,         TOP),
+  new Victor(LEFT,          BOTTOM),
+  new Victor(LEFT + PW / 2, BOTTOM + 6),
+  new Victor(RIGHT,         BOTTOM),
+];
+
+// ---------------------------------------------------------------------------
+// Ball definitions
+// ---------------------------------------------------------------------------
+// Text colours for each ball character
+const BALL_COLORS = [
+  '#ffffff',  // 0  cue     ◎  white
+  '#e8e8e8',  // 1–7        O  light grey
+  '#e8e8e8',
+  '#e8e8e8',
+  '#e8e8e8',
+  '#e8e8e8',
+  '#e8e8e8',
+  '#e8e8e8',
+  '#ff4444',  // 8          O  red  (the money ball)
+  '#ffcc00',  // 9–15       @  amber
+  '#ffcc00',
+  '#ffcc00',
+  '#ffcc00',
+  '#ffcc00',
+  '#ffcc00',
+  '#ffcc00',
+];
+const LABELS = ['◎','O','O','O','O','O','O','O','O',
+                '@','@','@','@','@','@','@'];
+
+function makeBall(id, x, y) {
+  return {
+    id,
+    label  : LABELS[id],
+    color  : BALL_COLORS[id],
+    stripe : id >= 9,
+    pos    : new Victor(x, y),
+    vel    : new Victor(0, 0),
+    r      : BALL_R,
+    sunk   : false,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Game state
+// ---------------------------------------------------------------------------
+let balls      = [];
+let phase      = 'idle';   // 'idle' | 'aiming' | 'rolling' | 'over'
+let aimOrigin  = null;
+let mouse      = new Victor(0, 0);
+let sunkLabels = [];
+
+// ---------------------------------------------------------------------------
+// Rack helper
+// ---------------------------------------------------------------------------
+function setup() {
+  balls      = [];
+  sunkLabels = [];
+  phase      = 'idle';
+
+  // Cue ball — left quarter of table
+  balls.push(makeBall(0, LEFT + PW * 0.25, TOP + PH / 2));
+
+  // Triangle rack — apex toward cue ball, pointing left
+  const rx = LEFT + PW * 0.65;
+  const ry = TOP  + PH / 2;
+  const d  = BALL_R * 2 + 0.6;         // center-to-center
+  const hx = d * Math.sqrt(3) / 2;     // horizontal step per row
+
+  // Standard 8-ball rack order: 8 in the middle, rest mixed solids/stripes
+  const order = [1, 9, 2, 10, 8, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15];
+  let i = 0;
+  for (let row = 0; row < 5; row++) {
+    for (let col = 0; col <= row; col++) {
+      balls.push(makeBall(
+        order[i++],
+        rx + row * hx,
+        ry + (col - row / 2) * d,
+      ));
+    }
+  }
+
+  msgEl.textContent = 'DRAG FROM [O] TO AIM • RELEASE TO SHOOT • R = RESTART';
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+function getCue()    { return balls.find(b => b.id === 0 && !b.sunk); }
+function allStopped(){ return balls.every(b => b.sunk || b.vel.length() < MIN_SPEED); }
+
+// ---------------------------------------------------------------------------
+// Physics tick
+// ---------------------------------------------------------------------------
+function tick() {
+  if (phase !== 'rolling') return;
+
+  balls.forEach(b => {
+    if (b.sunk) return;
+    b.pos.add(b.vel);
+    b.vel.multiplyScalar(FRICTION);
+    if (b.vel.length() < MIN_SPEED) { b.vel.x = 0; b.vel.y = 0; }
+    wallBounce(b);
+  });
+
+  ballCollisions();
+  pocketCheck();
+
+  if (phase === 'rolling' && allStopped()) {
+    afterRoll();
+  }
+}
+
+function wallBounce(b) {
+  const e = 0.78;
+  if (b.pos.x - b.r < LEFT)   { b.pos.x = LEFT   + b.r; b.vel.x =  Math.abs(b.vel.x) * e; }
+  if (b.pos.x + b.r > RIGHT)  { b.pos.x = RIGHT  - b.r; b.vel.x = -Math.abs(b.vel.x) * e; }
+  if (b.pos.y - b.r < TOP)    { b.pos.y = TOP    + b.r; b.vel.y =  Math.abs(b.vel.y) * e; }
+  if (b.pos.y + b.r > BOTTOM) { b.pos.y = BOTTOM - b.r; b.vel.y = -Math.abs(b.vel.y) * e; }
+}
+
+function ballCollisions() {
+  for (let i = 0; i < balls.length; i++) {
+    const a = balls[i];
+    if (a.sunk) continue;
+    for (let j = i + 1; j < balls.length; j++) {
+      const b = balls[j];
+      if (b.sunk) continue;
+
+      const delta = b.pos.clone().subtract(a.pos);
+      const dist  = delta.length();
+      const minD  = a.r + b.r;
+
+      if (dist < minD && dist > 0.001) {
+        // Positional correction
+        const half = delta.clone().normalize().multiplyScalar((minD - dist) * 0.5);
+        a.pos.subtract(half);
+        b.pos.add(half);
+
+        // Elastic impulse (equal mass)
+        const n   = delta.clone().normalize();
+        const rv  = a.vel.clone().subtract(b.vel);
+        const dvn = rv.dot(n);
+        if (dvn > 0) {
+          const imp = n.clone().multiplyScalar(dvn);
+          a.vel.subtract(imp);
+          b.vel.add(imp);
+        }
+      }
+    }
+  }
+}
+
+function pocketCheck() {
+  balls.forEach(b => {
+    if (b.sunk) return;
+    for (const p of POCKETS) {
+      if (b.pos.clone().subtract(p).length() < POCKET_R) {
+        b.sunk  = true;
+        b.vel.x = 0; b.vel.y = 0;
+        if (b.id !== 0) sunkLabels.push(b.label);
+        if (b.id === 8) {
+          phase = 'over';
+          msgEl.textContent = '█ 8-BALL SUNK — GAME OVER — PRESS R TO RESTART █';
+        }
+        break;
+      }
+    }
+  });
+}
+
+function afterRoll() {
+  if (phase === 'over') return;
+
+  // Cue ball sunk? — respawn (ball in hand at default spot)
+  if (!getCue()) {
+    balls = balls.filter(b => b.id !== 0);
+    balls.unshift(makeBall(0, LEFT + PW * 0.25, TOP + PH / 2));
+    msgEl.textContent = 'CUE BALL SUNK — BALL IN HAND — DRAG TO SHOOT';
+  }
+
+  const remaining = balls.filter(b => !b.sunk && b.id !== 0).length;
+  if (remaining === 0) {
+    phase = 'over';
+    msgEl.textContent = '██ ALL BALLS CLEARED! WELL PLAYED! PRESS R ██';
+    return;
+  }
+
+  phase = 'idle';
+  if (msgEl.textContent.includes('ROLLING')) {
+    msgEl.textContent = 'DRAG FROM [O] TO AIM • RELEASE TO SHOOT';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+function render() {
+  ctx.clearRect(0, 0, W, H);
+  drawTable();
+  balls.forEach(drawBall);
+  drawAimGuide();
+  drawSunkTray();
+}
+
+function drawTable() {
+  // Rails
+  ctx.fillStyle = '#3a2008';
+  ctx.fillRect(0, 0, W, H);
+
+  // Felt
+  ctx.fillStyle = '#145c28';
+  ctx.fillRect(LEFT, TOP, PW, PH);
+
+  // Subtle felt texture
+  ctx.strokeStyle = 'rgba(0,0,0,0.06)';
+  ctx.lineWidth = 1;
+  for (let x = LEFT; x <= RIGHT; x += 20) {
+    ctx.beginPath(); ctx.moveTo(x, TOP); ctx.lineTo(x, BOTTOM); ctx.stroke();
+  }
+  for (let y = TOP; y <= BOTTOM; y += 20) {
+    ctx.beginPath(); ctx.moveTo(LEFT, y); ctx.lineTo(RIGHT, y); ctx.stroke();
+  }
+
+  // Head string (dashed)
+  ctx.strokeStyle = 'rgba(255,255,255,0.07)';
+  ctx.setLineDash([4, 8]);
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  const hs = LEFT + PW * 0.25;
+  ctx.moveTo(hs, TOP); ctx.lineTo(hs, BOTTOM);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Pockets
+  POCKETS.forEach(p => {
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, POCKET_R, 0, Math.PI * 2);
+    const g = ctx.createRadialGradient(p.x, p.y, 1, p.x, p.y, POCKET_R);
+    g.addColorStop(0, '#030303');
+    g.addColorStop(1, '#111');
+    ctx.fillStyle = g;
+    ctx.fill();
+    ctx.strokeStyle = '#1a0e04';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  });
+
+  // Inner cushion line
+  ctx.strokeStyle = '#5a3510';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(LEFT, TOP, PW, PH);
+}
+
+function drawBall(b) {
+  if (b.sunk) return;
+  const { pos: { x, y }, color, label } = b;
+
+  ctx.save();
+  ctx.font         = "bold 26px 'Courier New', monospace";
+  ctx.textAlign    = 'center';
+  ctx.textBaseline = 'middle';
+
+  // Soft glow so chars pop off the felt
+  ctx.shadowColor  = color;
+  ctx.shadowBlur   = 10;
+
+  ctx.fillStyle = color;
+  ctx.fillText(label, x, y);
+  ctx.restore();
+}
+
+function drawAimGuide() {
+  if (phase !== 'aiming' || !aimOrigin) return;
+  const cue = getCue();
+  if (!cue) return;
+
+  const dx   = mouse.x - aimOrigin.x;
+  const dy   = mouse.y - aimOrigin.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 3) return;
+
+  const power = Math.min(dist / DRAG_SCALE, 1);
+  const nx = dx / dist, ny = dy / dist;
+
+  // Ghost trajectory line
+  ctx.save();
+  ctx.setLineDash([5, 9]);
+  ctx.strokeStyle = `rgba(255, 255, 180, ${0.22 + power * 0.48})`;
+  ctx.lineWidth   = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(cue.pos.x, cue.pos.y);
+  ctx.lineTo(cue.pos.x + nx * 190, cue.pos.y + ny * 190);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Cue stick behind ball (opposite direction)
+  ctx.strokeStyle = `rgba(200, 160, 60, ${0.5 + power * 0.3})`;
+  ctx.lineWidth   = 3;
+  ctx.lineCap     = 'round';
+  ctx.beginPath();
+  const pullLen = 30 + power * 40;
+  ctx.moveTo(cue.pos.x - nx * (BALL_R + 4),  cue.pos.y - ny * (BALL_R + 4));
+  ctx.lineTo(cue.pos.x - nx * (BALL_R + 4 + pullLen), cue.pos.y - ny * (BALL_R + 4 + pullLen));
+  ctx.stroke();
+  ctx.lineCap = 'butt';
+  ctx.restore();
+
+  // Power bar
+  const bx = LEFT, by = BOTTOM + 12, bw = 130, bh = 6;
+  ctx.fillStyle = '#0d0d0d';
+  ctx.fillRect(bx, by, bw, bh);
+  ctx.fillStyle = `hsl(${(1 - power) * 118}, 78%, 44%)`;
+  ctx.fillRect(bx, by, bw * power, bh);
+  ctx.strokeStyle = '#333';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(bx, by, bw, bh);
+  ctx.fillStyle   = '#555';
+  ctx.font        = '9px Courier New';
+  ctx.textAlign   = 'left';
+  ctx.fillText('PWR', bx + bw + 5, by + 6);
+}
+
+function drawSunkTray() {
+  if (sunkLabels.length === 0) return;
+  const x0 = RIGHT - sunkLabels.length * 18 - 4;
+  const y0 = TOP - 22;
+  ctx.fillStyle = 'rgba(0,0,0,0.55)';
+  ctx.fillRect(x0 - 4, y0 - 2, sunkLabels.length * 18 + 12, 16);
+  ctx.font = '10px Courier New';
+  ctx.textAlign = 'left';
+  sunkLabels.forEach((lbl, i) => {
+    const id = LABELS.indexOf(lbl);
+    ctx.fillStyle = (id === 8) ? '#777' : BALL_COLORS[id] || '#aaa';
+    ctx.fillText(lbl, x0 + i * 18, y0 + 10);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Game loop
+// ---------------------------------------------------------------------------
+function loop() {
+  tick();
+  render();
+  requestAnimationFrame(loop);
+}
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+function canvasPos(e) {
+  const rect   = canvas.getBoundingClientRect();
+  const scaleX = W / rect.width;
+  const scaleY = H / rect.height;
+  return new Victor(
+    (e.clientX - rect.left) * scaleX,
+    (e.clientY - rect.top)  * scaleY,
+  );
+}
+
+canvas.addEventListener('mousedown', e => {
+  if (phase !== 'idle') return;
+  aimOrigin = canvasPos(e);
+  mouse     = aimOrigin.clone();
+  phase     = 'aiming';
+  msgEl.textContent = '...';
+});
+
+canvas.addEventListener('mousemove', e => {
+  mouse = canvasPos(e);
+});
+
+canvas.addEventListener('mouseup', e => {
+  if (phase !== 'aiming') return;
+  const end  = canvasPos(e);
+  const dx   = end.x - aimOrigin.x;
+  const dy   = end.y - aimOrigin.y;
+  const dist = Math.hypot(dx, dy);
+
+  if (dist > 6) {
+    const cue = getCue();
+    if (cue) {
+      const speed = Math.min(dist / DRAG_SCALE, 1) * MAX_POWER;
+      cue.vel.x   = (dx / dist) * speed;
+      cue.vel.y   = (dy / dist) * speed;
+      phase = 'rolling';
+      msgEl.textContent = 'ROLLING...';
+    }
+  } else {
+    phase = 'idle';
+    msgEl.textContent = 'DRAG FROM [O] TO AIM • RELEASE TO SHOOT';
+  }
+  aimOrigin = null;
+});
+
+// Touch forwarding
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  const t = e.touches[0];
+  canvas.dispatchEvent(new MouseEvent('mousedown', { clientX: t.clientX, clientY: t.clientY }));
+}, { passive: false });
+
+canvas.addEventListener('touchmove', e => {
+  e.preventDefault();
+  const t = e.touches[0];
+  canvas.dispatchEvent(new MouseEvent('mousemove', { clientX: t.clientX, clientY: t.clientY }));
+}, { passive: false });
+
+canvas.addEventListener('touchend', e => {
+  e.preventDefault();
+  const t = e.changedTouches[0];
+  canvas.dispatchEvent(new MouseEvent('mouseup', { clientX: t.clientX, clientY: t.clientY }));
+}, { passive: false });
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'r' || e.key === 'R') setup();
+});
+
+// ---------------------------------------------------------------------------
+// Go
+// ---------------------------------------------------------------------------
+setup();
+loop();
+</script>
+</body>
+</html>
