@@ -2,6 +2,9 @@
 
 A browser-based 8-ball pool game where every ball is an ASCII character. No canvas sprites, no images — just `◎`, `O`, and `@` floating on green felt.
 
+<img width="985" height="570" alt="image" src="https://github.com/user-attachments/assets/5ea62c9a-12d3-4ad9-a1c0-4102d971857e" />
+
+
 ## Play
 
 Open `index.html` directly in a browser. No build step, no server required.
